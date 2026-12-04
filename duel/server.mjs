@@ -1,10 +1,11 @@
 import { randomInt } from "node:crypto";
 import { WebSocket, WebSocketServer } from "ws";
-import { compareInk, MAX_STROKES, rasterize, unpackInk, validStroke } from "./ink.mjs";
+import { compareInk, MAX_STROKES, packInk, rasterize, unpackInk, validStroke } from "./ink.mjs";
 import { references } from "./references.mjs";
 
 const ROOM_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const MAX_ROOMS = 200;
+const MIN_PREVIEW_INTERVAL_MS = 75;
 
 function newCode(rooms) {
   let code;
@@ -20,6 +21,11 @@ function send(socket, message) {
 
 function broadcast(room, message) {
   for (const player of room.players) send(player.socket, message);
+}
+
+function sendOpponentDrawing(room, player, ink) {
+  const opponent = room.players.find(member => member !== player);
+  if (opponent) send(opponent.socket, { type: "opponent-drawing", round: room.round.id, ink });
 }
 
 function sendStatus(room, notice = "") {
@@ -57,6 +63,7 @@ function startRound(room, duration) {
     player.strokes = [];
     player.ink = undefined;
     player.lockedAt = null;
+    player.lastPreviewAt = -Infinity;
   }
   round.timer = setTimeout(() => finishRound(room, round), duration);
   broadcast(room, { type: "round", id, reference, remainingMs: round.deadline - performance.now() });
@@ -150,10 +157,17 @@ export function attachDuel(server, { duration = 60_000, allowedOrigins = [] } = 
       if (player.lockedAt !== null) return;
 
       switch (message.type) {
+        case "preview":
+          if (now - player.lastPreviewAt >= MIN_PREVIEW_INTERVAL_MS && unpackInk(message.ink)) {
+            player.lastPreviewAt = now;
+            sendOpponentDrawing(room, player, message.ink);
+          }
+          break;
         case "drawing":
           if (unpackInk(message.ink)) {
             player.ink = message.ink;
             player.strokes = [];
+            sendOpponentDrawing(room, player, player.ink);
           }
           break;
         case "stroke":
@@ -172,7 +186,10 @@ export function attachDuel(server, { duration = 60_000, allowedOrigins = [] } = 
           // Millisecond precision allows a draw when players lock in together.
           player.lockedAt = Math.floor(now);
           if (room.players.every(member => member.lockedAt !== null)) finishRound(room, round);
-          else sendStatus(room);
+          else {
+            sendOpponentDrawing(room, player, player.ink ?? packInk(rasterize(player.strokes)));
+            sendStatus(room);
+          }
           break;
       }
     });
